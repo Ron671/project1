@@ -1,0 +1,106 @@
+// Builds the .NET web app in one namespace and deploys it to another
+pipeline {
+  agent {
+    kubernetes {
+      cloud 'kubernetes'
+      namespace 'devops'
+      defaultContainer 'dotnet'
+      yaml '''
+        apiVersion: v1
+        kind: Pod
+        spec:
+          serviceAccountName: webapp-deployer
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+          containers:
+            - name: dotnet
+              image: mcr.microsoft.com/dotnet/sdk:10.0
+              command: ["sleep", "infinity"]
+              env:
+                - name: HOME
+                  value: /tmp
+              resources:
+                requests:
+                  cpu: 250m
+                  memory: 512Mi
+                limits:
+                  memory: 2Gi
+            - name: kubectl
+              image: alpine/k8s:1.37.4
+              command: ["sleep", "infinity"]
+              env:
+                - name: HOME
+                  value: /tmp
+      '''
+    }
+  }
+
+  options {
+    disableConcurrentBuilds()
+    timeout(time: 30, unit: 'MINUTES')
+  }
+
+  environment {
+    DEPLOY_NAMESPACE = 'web'
+    REGISTRY = 'registry.kube-system.svc.cluster.local:80'
+    // The registry is inside the cluster and serves plain HTTP
+    DOTNET_CONTAINER_INSECURE_REGISTRIES = 'registry.kube-system.svc.cluster.local:80'
+    DOTNET_CLI_TELEMETRY_OPTOUT = '1'
+    DOTNET_NOLOGO = '1'
+  }
+
+  stages {
+    stage('Build') {
+      steps {
+        script {
+          env.IMAGE_TAG = "${env.BUILD_NUMBER}-${env.GIT_COMMIT.take(7)}"
+        }
+        sh 'dotnet build webapp -c Release'
+      }
+    }
+
+    stage('Push image') {
+      steps {
+        sh '''
+          dotnet publish webapp -c Release --no-build -t:PublishContainer \
+            -p:ContainerRegistry="$REGISTRY" \
+            -p:ContainerRepository=webapp \
+            -p:ContainerImageTag="$IMAGE_TAG"
+        '''
+      }
+    }
+
+    stage('Deploy') {
+      steps {
+        container('kubectl') {
+          sh '''
+            sed "s/IMAGE_TAG/$IMAGE_TAG/g" webapp/k8s.yaml | kubectl apply -n "$DEPLOY_NAMESPACE" -f -
+            kubectl rollout status deployment/webapp -n "$DEPLOY_NAMESPACE" --timeout=3m
+          '''
+        }
+      }
+    }
+
+    stage('Verify site') {
+      steps {
+        container('kubectl') {
+          sh '''
+            # Old pods may still answer for a moment after the rollout
+            for i in $(seq 15); do
+              version=$(curl -fsS "http://webapp.$DEPLOY_NAMESPACE/version" || true)
+              if [ "$version" = "$IMAGE_TAG" ]; then
+                echo "Site is up, version $version"
+                exit 0
+              fi
+              sleep 2
+            done
+            echo "Site did not return version $IMAGE_TAG (got: $version)"
+            exit 1
+          '''
+        }
+      }
+    }
+  }
+}
