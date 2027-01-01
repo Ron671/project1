@@ -1,0 +1,105 @@
+---
+# Where the website runs
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: web
+---
+# start.sh connects localhost:8081 to this port. Works for every deployed version
+apiVersion: v1
+kind: Service
+metadata:
+  name: webapp-external
+  namespace: web
+spec:
+  type: NodePort
+  selector:
+    app: webapp
+  ports:
+    - port: 80
+      targetPort: 8080
+      nodePort: 30081
+---
+# Where the app is built. Jenkins itself stays in devops
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: build
+---
+# Lets agents in build reach Jenkins at the same address as in devops: http://jenkins:8080
+apiVersion: v1
+kind: Service
+metadata:
+  name: jenkins
+  namespace: build
+spec:
+  type: ExternalName
+  externalName: jenkins.devops.svc.cluster.local
+---
+# Lets Jenkins create and delete agent pods in build
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jenkins-agents
+  namespace: build
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["get", "create"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jenkins-agents
+  namespace: build
+subjects:
+  - kind: ServiceAccount
+    name: jenkins
+    namespace: devops
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jenkins-agents
+---
+# Used by the build pod. Its permissions apply only in the web namespace
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: webapp-deployer
+  namespace: build
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: webapp-deployer
+  namespace: web
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "create", "patch"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: webapp-deployer
+  namespace: web
+subjects:
+  - kind: ServiceAccount
+    name: webapp-deployer
+    namespace: build
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: webapp-deployer
